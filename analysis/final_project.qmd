@@ -1,13 +1,17 @@
 ---
-title: "Final Project"
+title: "Household Energy Affordability, Solar Adoption and Targeted Energy Assistance"
 author: "Xiaorui Shi & Ruiyang Zhang"
 editor: visual
 execute:
-  warning: false
+  warning: true
 format: 
   html:
     embed-resources: true
 ---
+
+## Research questions and interpretation
+
+This study uses 2020 RECS household microdata to compare annual energy expenditures, examine the association between residential solar ownership and expenditures, and simulate a hypothetical targeted energy credit. Predictive models are evaluated on held-out households. The solar comparison is observational, not a causal estimate. The policy exercise is a static accounting scenario, not a forecast of actual program uptake or behavioral responses. Results below are generated from the code rather than copied from the original rendered report.
 
 ## Libraries
 
@@ -23,6 +27,7 @@ library(tictoc)
 library(tune)
 library(MatchIt)
 library(cobalt)
+library(vip)
 ```
 
 ## Data
@@ -104,125 +109,55 @@ recs <- recs %>%
 
 # Microsimulation
 
-With a higher annual household energy costs and the inequity among household characteristics, we come up with a new policy initiative aiming to reduce the energy costs of households of low income and high energy costs by providing energy credits. The bullet points are:\
-1. Energy credits are only eligible for households with an annual income lower than \$25,000 and a energy cost per person higher than \$1,293.\
-2. Household can receive a credit of \$200 or \$120 based on when their house was built.\
-3. Each elderly person can receive a credit of \$600 per year.\
-4. If the household has a medical device in use, the household can receive a credit of \$200 per year.\
-5. Every one level increase of household income will deduct the credit by \$2,500\*0.05 = \$125.
-
-## Build a calculator for the new policy
+Eligibility requires annual household income below $25,000 (income categories 1–7) and annual energy expenditure per person of at least $1,293. This is a per-person spending threshold, not the conventional energy-burden ratio (energy spending divided by income). The original illustrative formula assigns $200 for housing-vintage categories 1, 2, 6 and 7, $120 for categories 3, 4 and 5, $600 per household member age 65 or older, and $200 for medical-device use, less $125 per income category above the lowest. The category penalty is a design assumption, not a 5% marginal rate on actual income. Confirm the vintage schedule and test alternative thresholds before recommending a real policy.
 
 ```{r}
-#' Calculate energy credit
-#'
-#' @param cost Annual energy cost
-#' @param member Number of household members
-#' @param income Household income level
-#' @param year Year range the house built
-#' @param elderly Number of adults older than 65 in household
-#' @param medical Whether uses medical devices at home
-#'
-#' @returns Annual energy credit
-#'
-ec_calculator <- function(cost, member,income, year, elderly, medical) {
-  avg = cost/member
-  modified_income <- pmax(income - 1, 0)
-  if (income<8 & avg >=1293) {
-    if(year %in% c(1,2,6,7)){
-      credit <- pmax(200 + elderly * 600 + medical * 200 - 0.05*2500*modified_income,0)
-    }else if(year %in% c(3,4,5)){
-      credit <- pmax(120 + elderly * 600 + medical * 200 - 0.05*2500*modified_income,0)
-    }else{
-      credit<-pmax(elderly * 600 + medical * 200 - 0.05*2500*modified_income,0)
-    }
-  } 
-  return(credit)
-}
+# Keep one record per household; do not join on nonunique household traits.
+policy_data <- raw_recs %>%
+  transmute(doeid, cost = totaldol, member = nhsldmem,
+            income = moneypy, year = yearmaderange,
+            elderly = numadult2, medical = medicaldev,
+            weight = nweight)
+stopifnot(!anyNA(policy_data$doeid), !anyDuplicated(policy_data$doeid))
+
+policy_data <- policy_data %>%
+  mutate(valid = is.finite(cost) & cost >= 0 &
+           is.finite(member) & member > 0 &
+           income %in% 1:16 & year %in% 1:7 &
+           is.finite(elderly) & elderly >= 0 & elderly <= member &
+           medical %in% c(0, 1) &
+           is.finite(weight) & weight > 0)
+policy_data$valid[is.na(policy_data$valid)] <- FALSE
+tibble(input_n = nrow(policy_data),
+       excluded_n = sum(!policy_data$valid))
+
+micro_recs <- policy_data %>%
+  filter(valid) %>%
+  mutate(avg_cost = cost / member,
+         eligible = income < 8 & avg_cost >= 1293,
+         base = if_else(year %in% c(1, 2, 6, 7), 200, 120),
+         credit = if_else(eligible,
+                          pmax(base + elderly * 600 + medical * 200 -
+                                 125 * (income - 1), 0), 0),
+         post_cost = cost - credit,
+         avg_cost_decile = ntile(avg_cost, 10))
+stopifnot(!anyDuplicated(micro_recs$doeid), all(micro_recs$credit >= 0))
+
+# Final-weight point estimates; no design-based uncertainty claimed.
+micro_recs %>%
+  summarise(weighted_credit_total = sum(credit * weight),
+            represented_households = sum(weight),
+            weighted_recipients = sum(weight[credit > 0]))
+
+policy_groups <- micro_recs %>%
+  group_by(avg_cost_decile, income) %>%
+  summarise(n = n(), pre_cost = weighted.mean(cost, weight),
+            mean_credit = weighted.mean(credit, weight),
+            post_cost = weighted.mean(post_cost, weight), .groups = "drop")
+policy_groups
 ```
 
-## Apply the calculator to the dataset
-
-```{r}
-data_for_calculation <- recs %>% 
-  select(cost, nhsldmem, moneypy, yearmaderange, numadult2, medicaldev) %>% 
-  rename(member=nhsldmem,
-         income=moneypy,
-         year=yearmaderange,
-         elderly=numadult2,
-         medical = medicaldev)
-
-energy_credit <- data_for_calculation %>% 
-  mutate(
-    credit = pmap_dbl(
-      data_for_calculation,
-      .f = ec_calculator
-    )
-  )
-```
-
-## Check the policy outcome
-
-```{r}
-# add labels for better visualization
-income_labels <- c(
-  "Less than $5,000",
-  "$5,000 - $7,499",
-  "$7,500 - $9,999",
-  "$10,000 - $12,499",
-  "$12,500 - $14,999",
-  "$15,000 - $19,999",
-  "$20,000 - $24,999",
-  "$25,000 - $29,999",
-  "$30,000 - $34,999",
-  "$35,000 - $39,999",
-  "$40,000 - $49,999",
-  "$50,000 - $59,999",
-  "$60,000 - $74,999",
-  "$75,000 - $99,999",
-  "$100,000 - $149,999",
-  "$150,000 or more"
-)
-
-micro_recs <- left_join(energy_credit,recs,by=c("cost"="cost","member"="nhsldmem", "income"="moneypy","year"="yearmaderange","elderly"="numadult2","medical"="medicaldev")) %>%
-  mutate(avg_cost = cost/member,
-         avg_cost_decile = ntile(avg_cost, n = 10),
-         income = as.factor(income),
-         income = factor(income, levels = 1:16, labels = income_labels)) %>% 
-  as_survey_design(weights = final_nweight)
-
-# average credits by avg cost decile and income
-micro_recs %>% 
-  group_by(avg_cost_decile, income) %>% 
-  summarise(credit = survey_mean(credit)) %>% 
-  select(-credit_se) %>% 
-  pivot_wider(names_from = income, values_from = credit)
-
-# original cost by avg cost decile and income
-micro_recs %>% 
-  group_by(avg_cost_decile, income) %>% 
-  summarise(cost = survey_mean(cost)) %>% 
-  select(-cost_se) %>% 
-  pivot_wider(names_from = income, values_from = cost)
-
-# post-credit cost by avg cost decile and income
-micro_recs %>% 
-  mutate(post_cost = cost-credit) %>% 
-  group_by(avg_cost_decile, income) %>% 
-  summarise(post_cost = survey_mean(post_cost)) %>%
-  select(-post_cost_se) %>% 
-  pivot_wider(names_from = income, values_from = post_cost)
-
-# total cost of policy
-micro_recs %>% 
-  summarise(credit = survey_total(credit))
-```
-
-We can see that the credits concentrate to households of lower income and higher energy costs. The gaps between the least-cost group and the highest-cost group become narrower.\
-
-**Shortcomings of this policy**\
-1. **Sudden decrease in credits due to income level:** Data limitation.\
-2. **Total cost of this policy:** \$936M. Needs further consideration given that it’s a annual constant expenditure.\
+The estimates are conditional on the complete-case sample and assumed full take-up. Deciles are sample-based, while group means and totals use final survey weights. Use EIA's jackknife replicate weights for design-based uncertainty before publishing national estimates. Test caps at actual expenditure, alternative vintage schedules, income cliffs, and alternative eligibility rules. The previous $936.7 million result is withdrawn pending a fresh run because the published join used nonunique characteristics and may have duplicated households.
 
 # Further data cleaning
 
@@ -261,13 +196,13 @@ We applied three supervised learning algorithms:
 
 3\. XGBoost: A gradient boosting method offering high predictive power.
 
-Each model was trained using cross-validation, evaluated on a hold-out set, and compared using RMSE.
+Models use five-fold cross-validation on the training split and a common hold-out sample. Metrics are unweighted sample-level prediction diagnostics, not national population estimates. Yardstick rsq is squared correlation, not necessarily 1 minus SSE/SST.
 
 ## Data Processing
 
 We began by cleaning the RECS 2020 dataset and preparing it for modeling. The following preprocessing steps were applied:
 
-1.  Removed variables with excessive missing values and zero variance;
+1.  Excluded the household identifier and final survey weight from predictors; removed zero-variance predictors within recipes. The legacy recoding of negative survey codes should be checked variable-by-variable against the EIA codebook before publication;
 2.  Converted categorical variables to dummy variables;
 3.  Imputed missing numeric values using the median;
 4.  Normalized numeric variables when required (Lasso only);
@@ -278,7 +213,7 @@ We began by cleaning the RECS 2020 dataset and preparing it for modeling. The fo
 ```{r}
 
 lasso_rec <- recipe(cost ~ ., data = train_data) %>%
-  update_role(doeid, new_role = "id") %>%
+  update_role(doeid, final_nweight, new_role = "id") %>%
   step_unknown(all_nominal_predictors()) %>%
   step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
   step_impute_median(all_numeric_predictors()) %>%
@@ -321,14 +256,14 @@ metrics(lasso_preds, truth = cost, estimate = .pred)
 
 ```
 
-Performance on test set: RMSE: 725.28, MAE: 505.81, R²: 0.562
+The table above reports the hold-out metrics from this run.
 
 ## Model 2: Random Forest
 
 ```{r}
 
 rf_rec <- recipe(cost ~ ., data = train_data) %>%
-  update_role(doeid, new_role = "id") %>%
+  update_role(doeid, final_nweight, new_role = "id") %>%
   step_unknown(all_nominal_predictors()) %>%
   step_dummy(all_nominal_predictors()) %>%
   step_impute_median(all_numeric_predictors()) %>%
@@ -376,7 +311,7 @@ rf_preds <- predict(final_rf_fit, new_data = test_data) %>%
 metrics(rf_preds, truth = cost, estimate = .pred)
 ```
 
-Performance on test set: RMSE: 770.77, MAE: 531.60, R²: 0.519
+The table above reports the hold-out metrics from this run.
 
 ```{r}
 vip(final_rf_fit$fit$fit, num_features = 20)
@@ -388,7 +323,7 @@ This variable importance plot highlights the top predictors of household energy 
 
 ```{r}
 xgb_rec <- recipe(cost ~ ., data = train_data) %>%
-  update_role(doeid, new_role = "id") %>%
+  update_role(doeid, final_nweight, new_role = "id") %>%
   step_unknown(all_nominal_predictors()) %>%
   step_dummy(all_nominal_predictors()) %>%
   step_impute_median(all_numeric_predictors()) %>%
@@ -435,31 +370,9 @@ xgb_res %>% show_best()
 ```
 
 ```{r}
-xgb_spec <- boost_tree(
-  trees = 1000,
-  tree_depth = 3, 
-  min_n = 38,
-  loss_reduction = 0.0000003476791,                     
-  sample_size = 0.7421415	, 
-  mtry = 145,         
-  learn_rate = 0.089506014
-) %>%
-  set_engine("xgboost") %>%
-  set_mode("regression")
-
-xgb_wf <- workflow() %>%
-  add_recipe(xgb_rec) %>%
-  add_model(xgb_spec)
-
-xgb_resamples <- fit_resamples(
-  xgb_wf,
-  resamples = folds,
-  metrics = metric_set(rmse, rsq),
-  control = control_resamples(save_pred = TRUE)
-)
-xgb_metrics <- collect_metrics(xgb_resamples)
-
-final_xgb_fit <- fit(xgb_wf, data = train_data)
+best_xgb <- select_best(xgb_res, metric = "rmse")
+final_xgb_wf <- finalize_workflow(xgb_wf, best_xgb)
+final_xgb_fit <- fit(final_xgb_wf, data = train_data)
 
 xgb_preds <- predict(final_xgb_fit, new_data = test_data) %>%
   bind_cols(test_data %>% select(cost))
@@ -467,129 +380,83 @@ xgb_preds <- predict(final_xgb_fit, new_data = test_data) %>%
 metrics(xgb_preds, truth = cost, estimate = .pred)
 ```
 
-Performance on test set: RMSE: 698.98, MAE: 480.75, R²: 0.593
+The table above reports the hold-out metrics from this run.
 
-XGBoost shows the strongest predictive performance, suggesting the presence of non-linear and interaction effects that simpler models may fail to capture. However, Lasso remains valuable for interpretation and feature selection. These models can guide the targeting of energy subsidy programs by identifying households at higher risk of energy cost burden.
+Compare the newly generated hold-out metrics before ranking the models. In the original rendered report, XGBoost had the lowest displayed RMSE, but its final hyperparameters did not match the documented tuning run. The revised workflow uses the selected cross-validation configuration. These predictions are not evidence of causal drivers.
 
-# Nonparametric Evaluation of Solar Panel Impact on Energy Costs
+# Solar ownership and energy expenditure
 
-To complement our predictive modeling, we conduct a nonparametric analysis to estimate the causal effect of household solar panel installation on annual energy costs. Unlike traditional regression, this approach does not impose a functional form and better accommodates potential heterogeneity in household characteristics.
-
-We begin by conducting a basic permutation test that compares the mean annual energy cost between households with and without solar panels. This test randomly shuffles the treatment label (solar) 1,000 times to generate a distribution of mean differences under the null hypothesis of no treatment effect.
+Solar ownership is not randomized. The analysis compares observed annual expenditure across households with and without solar, first without adjustment and then using 1:1 nearest-neighbor propensity-score matching on income category, dwelling size, housing vintage and climate zone. Both comparisons are unweighted sample associations, not nationally representative estimates or proof of causal savings. Verify covariate balance, common support and remaining confounding before interpreting the matched contrast.
 
 ```{r}
-
-recs_perm <- recs %>%
-  filter(!is.na(solar), !is.na(cost)) %>%
-  mutate(solar = factor(solar, labels = c("No Solar", "Has Solar")))
-
-
-actual_diff <- recs_perm %>%
-  group_by(solar) %>%
-  summarise(mean_cost = mean(cost, na.rm = TRUE)) %>%
-  summarise(diff = mean_cost[solar == "Has Solar"] - mean_cost[solar == "No Solar"]) %>%
-  pull(diff)
-
-set.seed(050525)
-perm_diffs <- replicate(1000, {
-  shuffled <- recs_perm %>%
-    mutate(solar_perm = sample(solar)) %>%
-    group_by(solar_perm) %>%
-    summarise(mean_cost = mean(cost, na.rm = TRUE)) %>%
-    summarise(diff = mean_cost[solar_perm == "Has Solar"] - mean_cost[solar_perm == "No Solar"]) %>%
-    pull(diff)
-})
-
-p_value <- mean(abs(perm_diffs) >= abs(actual_diff))
-
-view(p_value)
-
-
-ggplot(data.frame(diff = perm_diffs), aes(x = diff)) +
-  geom_histogram(bins = 40, fill = "#b3cde3", color = "white") +
-  geom_vline(xintercept = actual_diff, color = "red", linetype = "dashed", linewidth = 1) +
-  labs(
-    title = "Permutation Test: Solar Panel vs Energy Cost",
-    subtitle = paste("Observed diff =", round(actual_diff, 2), "| p =", round(p_value, 4)),
-    x = "Permuted Mean Differences (Has Solar - No Solar)",
-    y = "Frequency"
-  ) +
-  theme_minimal()
-
-```
-
-The permutation test shows a significant cost difference of $468 between households with and without solar panels (p = 0), suggesting a strong association. However, since solar adoption is not randomly assigned, this result may reflect confounding factors such as home size, age, or location rather than a causal effect.
-
-## Matching-Based Permutation Test
-
-To address this concern, we implement a Matching + Permutation Test. Using nearest neighbor matching based on income level (moneypy), square footage (sqftest), housing vintage (yearmaderange), and climate zone (ba_climate), we construct a sample of households with and without solar panels that are comparable on key characteristics.
-
-This allows us to isolate the effect of solar panel installation while controlling for observed confounding variables.
-
-```{r}
+# Explicitly map the original RECS response: 0 = no, 1 = yes.
+solar_data <- raw_recs %>%
+  transmute(doeid, cost = totaldol, solar = solar,
+            moneypy = factor(moneypy), sqftest,
+            yearmaderange = factor(yearmaderange), ba_climate) %>%
+  filter(solar %in% c(0, 1), is.finite(cost), cost >= 0,
+         is.finite(sqftest), sqftest > 0,
+         as.character(moneypy) %in% as.character(1:16),
+         as.character(yearmaderange) %in% as.character(1:7),
+         !is.na(ba_climate)) %>%
+  mutate(ba_climate = factor(ba_climate)) %>%
+  drop_na()
+stopifnot(n_distinct(solar_data$solar) == 2,
+          !anyDuplicated(solar_data$doeid))
+mean_diff <- function(y, z) mean(y[z == 1]) - mean(y[z == 0])
+unmatched_diff <- mean_diff(solar_data$cost, solar_data$solar)
+set.seed(50525)
+B <- 9999L
+perm_diffs <- replicate(B, mean_diff(solar_data$cost, sample(solar_data$solar)))
+unmatched_p <- (1 + sum(abs(perm_diffs) >= abs(unmatched_diff))) / (B + 1)
 
 match_out <- matchit(solar ~ moneypy + sqftest + yearmaderange + ba_climate,
-                     data = recs_perm,
-                     method = "nearest", ratio = 1)
-
+                     data = solar_data, method = "nearest", ratio = 1,
+                     replace = FALSE, estimand = "ATT")
 matched_data <- match.data(match_out)
+pairs <- matched_data %>%
+  group_by(subclass) %>%
+  summarise(n = n(), treated = sum(solar == 1),
+            diff = mean(cost[solar == 1]) - mean(cost[solar == 0]),
+            .groups = "drop")
+stopifnot(nrow(pairs) > 0, all(pairs$n == 2), all(pairs$treated == 1))
+matched_diff <- mean(pairs$diff)
+# Swap labels within matched pairs, not across unrelated households.
+set.seed(50525)
+matched_perm <- replicate(B, mean(pairs$diff *
+                                   sample(c(-1, 1), nrow(pairs), replace = TRUE)))
+matched_p <- (1 + sum(abs(matched_perm) >= abs(matched_diff))) / (B + 1)
 
-actual_diff <- with(matched_data, 
-                    mean(cost[solar == "Has Solar"]) - mean(cost[solar == "No Solar"]))
-
-set.seed(050525)
-new_perm_diffs <- replicate(1000, {
-  matched_data %>%
-    mutate(solar_perm = sample(solar)) %>%
-    group_by(solar_perm) %>%
-    summarise(mean_cost = mean(cost, na.rm = TRUE)) %>%
-    summarise(diff = mean_cost[solar_perm == "Has Solar"] - mean_cost[solar_perm == "No Solar"]) %>%
-    pull(diff)
-})
-
-new_actual_diff <- matched_data %>%
-  group_by(solar) %>%
-  summarise(mean_cost = mean(cost, na.rm = TRUE)) %>%
-  summarise(diff = mean_cost[solar == "Has Solar"] - mean_cost[solar == "No Solar"]) %>%
-  pull(diff)
-
-
-new_p_value <- (sum(abs(perm_diffs) >= abs(actual_diff)) + 1) / (length(perm_diffs) + 1)
-
-
-view(new_p_value)
-
+tibble(comparison = c("Unmatched complete cases", "Matched pairs"),
+       difference_usd = c(unmatched_diff, matched_diff),
+       permutation_p = c(unmatched_p, matched_p),
+       households = c(nrow(solar_data), nrow(matched_data)))
 ```
 
-After matching households on observable characteristics such as income, square footage, and climate zone, we re-ran the permutation test on the matched sample. The observed cost difference not only remained substantial but became even more pronounced—increasing from \$468 in the unmatched sample to \$625 post-matching. The new p-value of 0.0001 confirms that the association between solar panel adoption and lower energy cost persists even when comparing structurally similar households. This suggests that the effect of solar panels may have been previously underestimated, likely due to favorable characteristics of solar adopters that masked the true treatment effect.
+The permutation calculations rely on exchangeability (within pairs for the matched analysis). Matching on four observed covariates cannot establish that assumption or eliminate unobserved selection. Report these as exploratory diagnostics, not proof of a treatment effect.
 
 ```{r}
-
-love.plot(match_out, 
-          binary = "std",          
-          var.order = "unadjusted",
-          threshold = 0.1,         
-          abs = TRUE,            
-          colors = c("gray60", "darkorange"), 
-          stat = "mean.diffs",
-          title = "Covariate Balance Before and After Matching") +
-  ggplot2::geom_vline(xintercept = 0.1, color = "red", linetype = "dashed") 
-
+summary(match_out, standardize = TRUE)
+love.plot(match_out, binary = "std", var.order = "unadjusted",
+          threshold = 0.1, abs = TRUE, stat = "mean.diffs",
+          title = "Covariate balance before and after matching")
 ```
-
-The figure shows the standardized mean differences of covariates before and after matching. Gray dots represent covariate imbalance prior to matching, while orange dots indicate the balance achieved after matching. The matching procedure significantly improved covariate balance, with nearly all orange dots falling within the red dashed line threshold of 0.1. This suggests that households with and without solar panels are now highly comparable in terms of key characteristics such as income, square footage, year built, and climate zone.
 
 ```{r}
 matched_data %>%
-  filter(!is.na(cost), cost > 0) %>%
-  mutate(solar = factor(solar, labels = c("No Solar", "Has Solar"))) %>%
+  filter(cost > 0) %>%
+  mutate(solar = factor(solar, levels = c(0, 1),
+                        labels = c("No solar", "Has solar"))) %>%
   ggplot(aes(x = cost, fill = solar)) +
   geom_density(alpha = 0.5) +
   scale_x_log10() +
-  labs(title = "Energy Cost Distribution After Matching",
-       x = "Energy Cost (log scale)", fill = "Solar") +
+  labs(title = "Annual energy expenditure in matched households",
+       x = "Annual expenditure (USD; log scale)", fill = "Solar") +
   theme_minimal()
-
 ```
 
-The figure displays the density distribution of annual energy cost (in log scale) for matched households, separated by solar panel ownership. After matching on observable characteristics, households with solar panels still show a lower overall cost distribution. The shift of the blue curve (Has Solar) to the left confirms that solar adoption is associated with reduced energy costs even after accounting for structural differences.
+## Policy implications and limitations
+
+Consider targeted energy assistance alongside options that improve access to solar, including for households unable to finance installation or use their own roofs. The RECS snapshot does not measure installation financing or establish savings over a solar system's lifetime. The credit simulation is illustrative; its fiscal total and distribution must be rerun after the household-level correction. Review all variable coding, survey uncertainty, matching overlap, and prediction validation before using the estimates for policy decisions.
+
+Source: [EIA 2020 RECS microdata and documentation](https://www.eia.gov/consumption/residential/data/2020/index.php?view=microdata).
